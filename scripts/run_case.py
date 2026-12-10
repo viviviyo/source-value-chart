@@ -146,6 +146,9 @@ def run(indir: Path, outdir: Path) -> dict:
         "uncertainty": [],
         "missing_values": [],
         "censored_values": [],
+        "missing_error_values": [],
+        "embedded_uncertainty_values": [],
+        "structure_issues": [],
         "change_log": [{"at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                         "what": "run_case.py 生成图稿"}],
         "task_excerpt": task_text[:400],
@@ -195,6 +198,9 @@ def run(indir: Path, outdir: Path) -> dict:
     res["artifacts"] = [f"figure.{e}" for e in ("svg", "pdf", "png")] + ["plot_map.json", "chart_spec.json"]
     res["missing_values"] = rendered.missing
     res["censored_values"] = rendered.censored
+    res["missing_error_values"] = rendered.missing_error
+    res["embedded_uncertainty_values"] = rendered.embedded_uncertainty
+    res["structure_issues"] = rendered.structure_issues
     res["uncertainty"].extend(rendered.warnings)
     res["uncertainty"].extend(spec.notes)
 
@@ -208,7 +214,9 @@ def run(indir: Path, outdir: Path) -> dict:
     if not rendered.plot_map:
         res["status"] = "failed"
         res["uncertainty"].append("没有画出任何数值点：检查 y 列是否为数值列。")
-    elif all_ok and not rendered.missing and not rendered.censored:
+    elif (all_ok and not rendered.missing and not rendered.censored
+          and not rendered.missing_error and not rendered.embedded_uncertainty
+          and not rendered.structure_issues):
         res["status"] = "ok"
     else:
         res["status"] = "partial"
@@ -218,6 +226,12 @@ def run(indir: Path, outdir: Path) -> dict:
                 reason.append(f"{len(rendered.missing)} 个单元格无值未画")
             if rendered.censored:
                 reason.append(f"{len(rendered.censored)} 个单元格是断限值/区间值")
+            if rendered.missing_error:
+                reason.append(f"{len(rendered.missing_error)} 个误差单元格无值")
+            if rendered.embedded_uncertainty:
+                reason.append(f"{len(rendered.embedded_uncertainty)} 个单元格含未绘制的内嵌误差")
+            if rendered.structure_issues:
+                reason.append(f"{len(rendered.structure_issues)} 行列数与表头不一致")
             res["uncertainty"].append("图已出但数据不完整：" + "；".join(reason) + "。")
         else:
             res["uncertainty"].append("自检未全部通过：" + "、".join(res["check_summary"]["failed"]))

@@ -13,6 +13,8 @@
 from __future__ import annotations
 
 import json
+import math
+import textwrap
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -49,6 +51,8 @@ class RenderResult:
     missing: list[dict] = field(default_factory=list)      # 没有数值、没画进去的格
     censored: list[dict] = field(default_factory=list)     # <0.01 / 12–15 这类非精确值
     missing_error: list[dict] = field(default_factory=list)  # 误差列里没有数的格
+    embedded_uncertainty: list[dict] = field(default_factory=list)
+    structure_issues: list[dict] = field(default_factory=list)
 
 
 def pick_cjk_font() -> str:
@@ -87,6 +91,36 @@ def apply_style(spec: ChartSpec, cjk: str) -> list[str]:
     return warnings
 
 
+def _display_x_labels(cats: list[str]) -> tuple[list[str], int, str, str]:
+    max_len = max((len(c) for c in cats), default=0)
+    if max_len <= 16 and len(cats) <= 8:
+        return cats, 0, "center", ""
+    wrapped = ["\n".join(textwrap.wrap(c, width=14)) or c for c in cats]
+    rotation = 90 if max_len > 24 or len(cats) > 10 else 45
+    ha = "center" if rotation == 90 else "right"
+    warning = f"{len(cats)} 个类目标签过长或过密，已自动换行/旋转以避免重叠。"
+    return wrapped, rotation, ha, warning
+
+
+def _display_y_labels(cats: list[str]) -> tuple[list[str], str]:
+    if max((len(c) for c in cats), default=0) <= 28:
+        return cats, ""
+    wrapped = ["\n".join(textwrap.wrap(c, width=28)) or c for c in cats]
+    return wrapped, f"{len(cats)} 个类目标签过长，已自动换行以避免挤压绘图区。"
+
+
+def _magnitude_warning(data: dict[str, list[tuple[float, str]]]) -> str:
+    values = [abs(v) for vals in data.values() for v, _ in vals if v == v and v != 0]
+    if len(values) < 2:
+        return ""
+    low, high = min(values), max(values)
+    if low <= 0 or high / low < 1e4:
+        return ""
+    orders = int(math.floor(math.log10(high)) - math.floor(math.log10(low)))
+    return (f"数值跨约 {orders} 个数量级（{low:g} 到 {high:g}），"
+            "线性轴会压缩较小值，比较量级时请谨慎解读或另用对数图。")
+
+
 def _series_values(table: Table, spec: ChartSpec):
     """按行取数：类目与数值必须来自同一行，否则行里有空列就会整体错位。
 
@@ -95,12 +129,23 @@ def _series_values(table: Table, spec: ChartSpec):
     xi = table.col_index(spec.x)
     if xi is None:
         raise ValueError(f"表格里找不到 x 列：{spec.x}")
-    rows = [r for r in table.rows if xi < len(r)]
-    cats = [r[xi].text for r in rows]
+    rows = table.rows
+    cats: list[str] = []
+    x_missing: list[bool] = []
+    for index, row in enumerate(rows, start=1):
+        cell = row[xi] if xi < len(row) else None
+        if cell is not None and cell.text.strip():
+            cats.append(cell.text.strip())
+            x_missing.append(False)
+        else:
+            row_number = row[0].row if row else index
+            cats.append(f"(row {row_number})")
+            x_missing.append(True)
 
     data: dict[str, list[tuple[float, str]]] = {}
     missing: list[dict] = []
     censored: list[dict] = []
+    embedded: list[dict] = []
     for name in spec.y:
         yi = table.col_index(name)
         if yi is None:
@@ -109,12 +154,20 @@ def _series_values(table: Table, spec: ChartSpec):
         vals: list[tuple[float, str]] = []
         for i, r in enumerate(rows):
             cat = cats[i]
+            ycell = r[yi] if yi < len(r) else None
+            yloc = table.locator(ycell) if ycell is not None else ""
+            if x_missing[i]:
+                vals.append((float("nan"), ""))
+                missing.append({"series": head, "category": cat, "source": yloc,
+                                "text": ycell.text if ycell is not None else "",
+                                "why": "类目单元格没有值，该点无法定位"})
+                continue
             if yi >= len(r):
                 vals.append((float("nan"), ""))
                 missing.append({"series": head, "category": cat, "source": "",
                                 "text": "", "why": "该行缺这一列"})
                 continue
-            cell = r[yi]
+            cell = ycell
             loc = table.locator(cell)
             v = cell.num
             if v is None:
@@ -126,6 +179,10 @@ def _series_values(table: Table, spec: ChartSpec):
             if kind != "exact":
                 censored.append({"series": head, "category": cat, "source": loc,
                                  "text": cell.text, "kind": kind, "used": v})
+            uncertainty = DS.embedded_uncertainty(cell.text)
+            if uncertainty is not None:
+                embedded.append({"series": head, "category": cat, "source": loc,
+                                 "text": cell.text, "value": v, "uncertainty": uncertainty})
             vals.append((v, loc))
         data[head] = vals
 
@@ -137,7 +194,15 @@ def _series_values(table: Table, spec: ChartSpec):
                 if ei < len(r) and r[ei].num is None:
                     missing_error.append({"series": table.header[ei], "category": cats[i],
                                           "source": table.locator(r[ei]), "text": r[ei].text})
-    return cats, data, missing, censored, missing_error
+                elif ei >= len(r):
+                    source_cell = r[xi] if xi < len(r) else (r[0] if r else None)
+                    missing_error.append({
+                        "series": table.header[ei],
+                        "category": cats[i],
+                        "source": table.locator(source_cell) if source_cell is not None else "",
+                        "text": "",
+                    })
+    return cats, data, missing, censored, missing_error, embedded
 
 
 def render(table: Table, spec: ChartSpec, outdir: Path, stem: str = "figure") -> RenderResult:
@@ -145,7 +210,8 @@ def render(table: Table, spec: ChartSpec, outdir: Path, stem: str = "figure") ->
     warnings = apply_style(spec, cjk)
     outdir.mkdir(parents=True, exist_ok=True)
 
-    cats, data, missing, censored, missing_error = _series_values(table, spec)
+    cats, data, missing, censored, missing_error, embedded = _series_values(table, spec)
+    structure_issues = table.row_width_issues()
     plot_map: list[PlotPoint] = []
     fig, ax = plt.subplots()
 
@@ -161,6 +227,21 @@ def render(table: Table, spec: ChartSpec, outdir: Path, stem: str = "figure") ->
     if missing_error:
         warnings.append(f"误差列的 {len(missing_error)} 个单元格没有数值，这些点不画误差线"
                         "（不当作 0 误差）")
+    if embedded:
+        warnings.append(f"{len(embedded)} 个单元格含内嵌误差（如 ±），图上只画中心值；"
+                        "若需要误差线，请提供独立误差列。")
+    if structure_issues:
+        preview = "、".join(
+            f"第 {item['row']} 行 {item['actual_columns']}/{item['expected_columns']} 列"
+            for item in structure_issues[:5]
+        )
+        warnings.append(f"有 {len(structure_issues)} 行的列数与表头不一致：{preview}；"
+                        "已按列序号逐行对齐，请复核是否缺列、错列或有多余分隔符。")
+    magnitude_warning = _magnitude_warning(data)
+    if magnitude_warning:
+        warnings.append(magnitude_warning)
+    x_tick_labels, x_rotation, x_ha, x_label_warning = _display_x_labels(cats)
+    y_tick_labels, y_label_warning = _display_y_labels(cats)
 
     if spec.chart_type in ("bar", "barh"):
         n = len(data)
@@ -179,9 +260,10 @@ def render(table: Table, spec: ChartSpec, outdir: Path, stem: str = "figure") ->
                 ei = table.col_index(spec.error)
                 if ei is not None:
                     # 缺失的误差写成 NaN，matplotlib 会跳过它；写成 0 就是"声称无误差"
-                    errs = [c.num if c.num is not None else float("nan")
-                            for c in table.cells(ei)]
-                    errs += [float("nan")] * (len(cats) - len(errs))
+                    errs = [
+                        r[ei].num if ei < len(r) and r[ei].num is not None else float("nan")
+                        for r in table.rows
+                    ]
                     if spec.chart_type == "barh":
                         ax.errorbar([x for x in heights], offsets, xerr=errs[:len(offsets)], fmt="none",
                                     ecolor="#333333", elinewidth=0.8, capsize=2)
@@ -190,11 +272,14 @@ def render(table: Table, spec: ChartSpec, outdir: Path, stem: str = "figure") ->
                                     ecolor="#333333", elinewidth=0.8, capsize=2)
         if spec.chart_type == "bar":
             ax.set_xticks(range(len(cats)))
-            ax.set_xticklabels(cats, rotation=0 if max((len(c) for c in cats), default=0) <= 8 else 30,
-                               ha="right" if max((len(c) for c in cats), default=0) > 8 else "center")
+            ax.set_xticklabels(x_tick_labels, rotation=x_rotation, ha=x_ha)
+            if x_label_warning:
+                warnings.append(x_label_warning)
         else:
             ax.set_yticks(range(len(cats)))
-            ax.set_yticklabels(cats)
+            ax.set_yticklabels(y_tick_labels)
+            if y_label_warning:
+                warnings.append(y_label_warning)
         ax.axhline(0, color="#999999", linewidth=0.6, zorder=0) if spec.chart_type == "bar" else None
 
     elif spec.chart_type == "line":
@@ -206,8 +291,9 @@ def render(table: Table, spec: ChartSpec, outdir: Path, stem: str = "figure") ->
                 if v == v and loc:
                     plot_map.append(PlotPoint(series=name, category=cat, value=v, locator=loc))
         ax.set_xticks(range(len(cats)))
-        ax.set_xticklabels(cats, rotation=0 if max((len(c) for c in cats), default=0) <= 8 else 30,
-                           ha="right" if max((len(c) for c in cats), default=0) > 8 else "center")
+        ax.set_xticklabels(x_tick_labels, rotation=x_rotation, ha=x_ha)
+        if x_label_warning:
+            warnings.append(x_label_warning)
 
     elif spec.chart_type == "scatter":
         name = next(iter(data))
@@ -226,14 +312,33 @@ def render(table: Table, spec: ChartSpec, outdir: Path, stem: str = "figure") ->
         ax.set_xlabel(spec.xlabel or spec.x)
 
     elif spec.chart_type == "box":
+        categories = list(dict.fromkeys(cats))
+        series_names = list(data)
+        width = 0.8 / max(len(series_names), 1)
         for k, (name, vals) in enumerate(data.items()):
-            groups = {}
+            groups = {category: [] for category in categories}
             for cat, (v, loc) in zip(cats, vals):
                 if v == v and loc:
                     groups.setdefault(cat, []).append(v)
                     plot_map.append(PlotPoint(series=name, category=cat, value=v, locator=loc))
-            ax.boxplot(list(groups.values()), labels=list(groups.keys()), showfliers=True)
-            break
+            box_data = [groups[category] for category in categories if groups[category]]
+            box_categories = [category for category in categories if groups[category]]
+            if not box_data:
+                continue
+            base_positions = [categories.index(category) + 1 for category in box_categories]
+            offset = (k - (len(series_names) - 1) / 2) * width
+            positions = [position + offset for position in base_positions]
+            artists = ax.boxplot(box_data, positions=positions, widths=width * 0.8,
+                                 showfliers=True, patch_artist=True)
+            for patch in artists["boxes"]:
+                patch.set_facecolor(spec.style.colors[k % len(spec.style.colors)])
+                patch.set_alpha(0.75)
+            artists["boxes"][0].set_label(name)
+        box_labels, box_rotation, box_ha, box_label_warning = _display_x_labels(categories)
+        ax.set_xticks(range(1, len(categories) + 1))
+        ax.set_xticklabels(box_labels, rotation=box_rotation, ha=box_ha)
+        if box_label_warning:
+            warnings.append(box_label_warning)
 
     elif spec.chart_type == "heatmap":
         import numpy as np
@@ -241,7 +346,9 @@ def render(table: Table, spec: ChartSpec, outdir: Path, stem: str = "figure") ->
         grid = [[v for v, _ in data[n]] for n in names]
         im = ax.imshow(np.array(grid, dtype=float), aspect="auto", cmap="viridis")
         ax.set_xticks(range(len(cats)))
-        ax.set_xticklabels(cats, rotation=30, ha="right")
+        ax.set_xticklabels(x_tick_labels, rotation=x_rotation, ha=x_ha)
+        if x_label_warning:
+            warnings.append(x_label_warning)
         ax.set_yticks(range(len(names)))
         ax.set_yticklabels(names)
         for r, n in enumerate(names):
@@ -269,7 +376,8 @@ def render(table: Table, spec: ChartSpec, outdir: Path, stem: str = "figure") ->
     if spec.style.grid:
         ax.grid(True, axis="y", color="#DDDDDD", linewidth=0.6, zorder=0)
         ax.set_axisbelow(True)
-    if len(data) > 1 or spec.chart_type in ("line", "scatter"):
+    if (spec.chart_type != "heatmap"
+            and (len(data) > 1 or spec.chart_type in ("line", "scatter"))):
         ax.legend(loc=spec.style.legend_pos, frameon=False, fontsize=spec.style.font_size)
     for side in ("top", "right"):
         ax.spines[side].set_visible(False)
@@ -291,13 +399,16 @@ def render(table: Table, spec: ChartSpec, outdir: Path, stem: str = "figure") ->
         "n_expected": len(cats) * max(len(data), 1),
         "n_missing": len(missing),
         "n_censored": len(censored),
+        "n_embedded_uncertainty": len(embedded),
+        "n_structure_issues": len(structure_issues),
         "dpi": spec.style.dpi,
         "figsize": list(spec.style.figsize),
         "font": cjk or "DejaVu Sans",
     }
     return RenderResult(artifacts=arts, plot_map=plot_map, font_used=cjk, axes_summary=summary,
                         warnings=warnings, missing=missing, censored=censored,
-                        missing_error=missing_error)
+                        missing_error=missing_error, embedded_uncertainty=embedded,
+                        structure_issues=structure_issues)
 
 
 def write_plot_map(path: Path, result: RenderResult) -> None:

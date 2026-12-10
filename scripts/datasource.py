@@ -69,6 +69,23 @@ def parse_number(text: str) -> float | None:
         return None
 
 
+def embedded_uncertainty(text: str) -> float | None:
+    """Return an uncertainty written inside a value cell, if one is present."""
+    t = str(text or "").strip().replace("\u2212", "-").replace("−", "-")
+    t = t.replace("，", "").replace(",", "")
+    for sep in ("±", "+/-", "+-"):
+        if sep in t:
+            right = t.split(sep, 1)[1]
+            match = _NUM_TOKEN.search(right)
+            return abs(float(match.group(0))) if match else None
+    match = re.fullmatch(
+        r"\s*[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?\s*\(\s*"
+        r"([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)\s*\)\s*",
+        t,
+    )
+    return abs(float(match.group(1))) if match else None
+
+
 def is_censored(text: str) -> bool:
     """`<0.01` / `>100` 这类是「断限值」，不是精确数。画在图上只能当边界用。"""
     t = str(text or "").strip()
@@ -140,6 +157,22 @@ class Table:
                     return c
         return None
 
+    def row_width_issues(self) -> list[dict]:
+        expected = len(self.header)
+        issues: list[dict] = []
+        for index, row in enumerate(self.rows, start=1):
+            if len(row) == expected:
+                continue
+            first = row[0] if row else None
+            issues.append({
+                "row": index,
+                "line": first.line if first is not None else None,
+                "source": self.locator(first) if first is not None else "",
+                "expected_columns": expected,
+                "actual_columns": len(row),
+            })
+        return issues
+
 
 def _norm(s: str) -> str:
     return re.sub(r"[\s_\-]+", "", str(s or "")).casefold()
@@ -201,8 +234,6 @@ def load_csv(path: Path) -> Table:
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         parts = [p.strip() for p in _split_line(line, delim)]
-        if len(parts) < 2:
-            continue
         cells = [Cell(text=p, row=len(rows) + 1, col=j + 1, line=i + 1) for j, p in enumerate(parts)]
         rows.append(cells)
     return Table(path=path, header=header, rows=rows, delimiter=delim)

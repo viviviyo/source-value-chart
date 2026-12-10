@@ -110,7 +110,7 @@ pdf_font     FontFile×1 Type3×0    png_dpi  300 dpi
 ## 自测
 
 ```bash
-python tests/test_chart.py     # 52 项，全绿
+python tests/test_chart.py     # 64 项，全绿
 ```
 
 覆盖：9 类数值写法、五种格式的行列定位、作图意图三级优先、端到端 7 项自检、
@@ -142,5 +142,5 @@ p2-datachart/
 
 ## 依赖
 
-Python ≥ 3.9 + `matplotlib`（唯一第三方依赖，其余全标准库）。
+Python ≥ 3.9 + `matplotlib`（唯一直接第三方依赖，含 NumPy 传递依赖，其余全标准库）。
 字体不随包分发，运行时探测系统 CJK 字体；探测不到会退回 DejaVu Sans 并在 `uncertainty` 里说明"中文可能显示为方框"。

@@ -62,6 +62,9 @@ python scripts/run_case.py --input tests/fixtures/case_basic --out /tmp/out
   "sources": [ { "file": "data.csv", "rows": 3, "columns": [ … ] } ],
   "missing_values": [],           // 没有数值、因此没画进去的格（含定位与原文）
   "censored_values": [],          // 断限值/区间值，图上用的是边界值或下界
+  "missing_error_values": [],     // 误差列无值，不按 0 误差绘制
+  "embedded_uncertainty_values": [], // 单元格内嵌的 ± 误差，只画中心值并告警
+  "structure_issues": [],         // 行宽与表头不一致等结构问题
   "uncertainty": [ … ],           // 所有"没做到"的地方，一条都不藏
   "change_log": [ { "at": "…", "what": "run_case.py 生成图稿" } ]
 }
@@ -148,7 +151,15 @@ ND  n.a.  NaN  n.d.  —  空   →  None（缺失就是缺失，绝不当 0）
 | `pdf_font_embedded` | PDF 字体嵌入且非位图字形 | `/FontFile` > 0 且 `/Type3` = 0 |
 | `png_dpi` | 分辨率符合声明 | `pHYs` 反算 dpi 与 `spec.dpi` 差 ≤ max(2, 1%) |
 
-图注里若写了 `n=12`，额外比对 `caption_n`：与表格实际行数必须一致。
+图注里若写了 `n=12`，额外比对 `caption_n`：与表格实际行数必须一致（`task.md` 与标题两处都扫）。
+
+`status` 的三种取值不是形容词，是判据：
+
+- `ok` —— 七项全过，且没有 `missing_values` / `censored_values` / `missing_error_values` / `embedded_uncertainty_values` / `structure_issues`；
+- `partial` —— 图出了，但上面任一类"没做到"非空，`uncertainty` 逐条说明；
+- `failed` —— 出不了图（无表、无数值列、配置列对不上、绘图异常），仍写 `result.json`。
+
+只把检查项算 `pass` 而不看这几张"没做到"清单，就会得到"图很漂亮、但少了一根柱子还没人说"的结果——那正是这道题要防的失败。
 
 ---
 
@@ -161,7 +172,11 @@ ND  n.a.  NaN  n.d.  —  空   →  None（缺失就是缺失，绝不当 0）
 | 只有散文、没有表 | `status=failed`，不硬造图 | 是 |
 | 单元格是 `ND`/空 | 该点跳过不画（不补 0，也不画假点），逐个列进 `missing_values` 与 `uncertainty`，`status=partial` | 是 |
 | 单元格是 `<0.01` / `>100` / `12–15` | 图上用边界值或下界，但逐个列进 `censored_values`，说明"这不是精确值"，`status=partial` | 是 |
-| 误差列有空格 | 该点不画误差线（不写成 0 误差，那等于"声称无误差"） | 是 |
+| 误差列有空格 | 该点不画误差线（不写成 0 误差，那等于"声称无误差"），列进 `missing_error_values`，`status=partial` | 是 |
+| 单元格内嵌误差（`12.4±0.8`，且没给误差列） | 只画中心值，把 `±` 记进 `embedded_uncertainty_values` 并告警"未绘制" | 是 |
+| 某行列数与表头不一致（短行/多余分隔符） | 按列序号逐行对齐，不把后续行整体平移；行宽异常列进 `structure_issues`，`status=partial` | 是 |
+| 类目名过长或过密（>16 字符 / >8 个） | 自动换行 + 旋转 45°/90°，并告警 | 是 |
+| 同一列量级跨度 > 10⁴ | 保留线性轴（不擅自改对数），告警"小值会被压扁" | 是 |
 | 显式配置点名的列在表里找不到 | `status=failed`，**不退到结构推断去画另一组系列**（画错系列比画不出来更糟） | 是 |
 | 多张表同时存在 | 按 `task.md` 关键词与列名打分选一张，**把其余表名列进 uncertainty** | 是 |
 | 无中文字体 | 退回 DejaVu Sans，明写"可能显示为方框" | 是 |
@@ -212,7 +227,7 @@ ND  n.a.  NaN  n.d.  —  空   →  None（缺失就是缺失，绝不当 0）
 ## 八、自查方法（跑完怎么确认它没骗你）
 
 ```bash
-python tests/test_chart.py        # 52 项回归，全绿才算能交
+python tests/test_chart.py        # 64 项回归，全绿才算能交
 ```
 
 回归覆盖：数值解析 9 类写法、行列定位（csv/md/json/xlsx/pdf）、作图意图三级优先、
@@ -237,9 +252,9 @@ scripts/spec.py          作图意图 → ChartSpec
 scripts/render.py        出图 + 图元溯源 + 三件套导出
 scripts/check.py         七项自检（含回源逐点校验）
 scripts/run_case.py      平台入口：探测 → 跑 → 镜像
-tests/test_chart.py      52 项回归
+tests/test_chart.py      64 项回归
 tests/fixtures/case_basic/  演示用示例输入（非正式案例）
 ```
 
-依赖：Python ≥ 3.9，`matplotlib`（唯一第三方依赖；其余全用标准库）。
+依赖：Python ≥ 3.9，`matplotlib`（唯一直接第三方依赖，含 NumPy 传递依赖；其余全用标准库）。
 字体：不随包分发，运行时探测系统字体；探测不到会明确降级并在 `uncertainty` 里说明。

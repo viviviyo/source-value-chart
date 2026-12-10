@@ -575,5 +575,184 @@ class TestCaptionAndMirror(unittest.TestCase):
         self.assertEqual(run_case.mirror_outputs(main, ("result.json",), (str(main.parent / "x" / "deep"),)), [])
 
 
+class TestRound2Regressions(unittest.TestCase):
+    def test_cell_embedded_uncertainty_is_preserved_and_warned(self) -> None:
+        d = _mkcase("round2_embedded_error", {
+            "case.json": json.dumps({
+                "case_id": "embedded-error",
+                "chart": {"chart_type": "bar", "x": "Group", "y": ["Value"]},
+            }),
+            "d.csv": "Group,Value\nA,12.4\u00b10.8\nB,10.0\n",
+        })
+        res = run_case.run(d, _TMP / "round2_embedded_error_out")
+        self.assertEqual(res["status"], "partial")
+        self.assertEqual(len(res["embedded_uncertainty_values"]), 1)
+        self.assertEqual(res["embedded_uncertainty_values"][0]["uncertainty"], 0.8)
+        self.assertTrue(any("内嵌误差" in warning for warning in res["uncertainty"]))
+
+    def test_barh_config_is_not_reinterpreted_as_bar(self) -> None:
+        d = _mkcase("round2_barh", {
+            "case.json": json.dumps({
+                "case_id": "barh-regression",
+                "chart": {"chart_type": "barh", "x": "Group", "y": ["Value"]},
+            }),
+            "d.csv": "Group,Value\nA,1\nB,2\n",
+        })
+        res = run_case.run(d, _TMP / "round2_barh_out")
+        self.assertEqual(res["status"], "ok", res["uncertainty"])
+        self.assertEqual(res["chart"]["type"], "barh")
+
+    def test_box_chart_renders_with_current_matplotlib(self) -> None:
+        d = _mkcase("round2_box", {
+            "case.json": json.dumps({
+                "case_id": "box-regression",
+                "chart": {"chart_type": "box", "x": "Group", "y": ["Value"]},
+            }),
+            "d.csv": "Group,Value\nA,1\nA,2\nB,3\nB,4\n",
+        })
+        res = run_case.run(d, _TMP / "round2_box_out")
+        self.assertEqual(res["status"], "ok", res["uncertainty"])
+        trace = next(c for c in res["checks"] if c["id"] == "value_trace")
+        self.assertEqual(trace["measured"], "4/4 命中")
+
+    def test_box_with_two_series_draws_and_traces_both(self) -> None:
+        d = _mkcase("round2_box_multi", {
+            "case.json": json.dumps({
+                "case_id": "box-multi",
+                "chart": {"chart_type": "box", "x": "Group", "y": ["Y1", "Y2"]},
+            }),
+            "d.csv": "Group,Y1,Y2\nA,1,2\nA,1.5,2.5\nB,3,4\nB,3.5,4.5\n",
+        })
+        res = run_case.run(d, _TMP / "round2_box_multi_out")
+        self.assertEqual(res["status"], "ok", res["uncertainty"])
+        trace = next(c for c in res["checks"] if c["id"] == "value_trace")
+        complete = next(c for c in res["checks"] if c["id"] == "values_complete")
+        legend = next(c for c in res["checks"] if c["id"] == "legend_series")
+        self.assertEqual(trace["measured"], "8/8 命中")
+        self.assertIn("实绘 8 / 应绘 8", complete["measured"])
+        self.assertTrue(legend["pass"], legend)
+
+    def test_heatmap_uses_axis_labels_without_empty_legend(self) -> None:
+        d = _mkcase("round2_heatmap_legend", {
+            "case.json": json.dumps({
+                "case_id": "heatmap-legend",
+                "chart": {"chart_type": "heatmap", "x": "Group", "y": ["A", "B"]},
+            }),
+            "d.csv": "Group,A,B\nG1,1,2\nG2,1.5,2.5\n",
+        })
+        res = run_case.run(d, _TMP / "round2_heatmap_legend_out")
+        legend = next(c for c in res["checks"] if c["id"] == "legend_series")
+        self.assertTrue(legend["pass"], legend)
+        svg = (_TMP / "round2_heatmap_legend_out" / "figure.svg").read_text(
+            encoding="utf-8", errors="replace"
+        )
+        self.assertNotIn('id="legend_1"', svg)
+
+    def test_ragged_short_row_is_not_silently_dropped(self) -> None:
+        d = _mkcase("round2_ragged_short", {
+            "case.json": json.dumps({
+                "case_id": "ragged-short",
+                "chart": {"chart_type": "bar", "x": "Group", "y": ["Value"]},
+            }),
+            "d.csv": "Group,Value\nA,1\nB\nC,3\n",
+        })
+        res = run_case.run(d, _TMP / "round2_ragged_short_out")
+        self.assertEqual(res["status"], "partial")
+        self.assertEqual(len(res["missing_values"]), 1)
+        self.assertTrue(res["structure_issues"])
+        complete = next(c for c in res["checks"] if c["id"] == "values_complete")
+        self.assertFalse(complete["pass"])
+        self.assertIn("实绘 2 / 应绘 3", complete["measured"])
+
+    def test_ragged_extra_column_is_reported(self) -> None:
+        d = _mkcase("round2_ragged_extra", {
+            "case.json": json.dumps({
+                "case_id": "ragged-extra",
+                "chart": {"chart_type": "bar", "x": "Group", "y": ["Value"]},
+            }),
+            "d.csv": "Group,Value\nA,1\nB,2,unexpected\nC,3\n",
+        })
+        res = run_case.run(d, _TMP / "round2_ragged_extra_out")
+        self.assertEqual(res["status"], "partial")
+        self.assertEqual(len(res["structure_issues"]), 1)
+        self.assertTrue(any("列" in u for u in res["uncertainty"]))
+
+    def test_long_category_labels_do_not_overlap(self) -> None:
+        rows = ["Group,Value"]
+        rows += [f"very_long_category_name_{i:02d}_abcd,{i}" for i in range(1, 13)]
+        d = _mkcase("round2_long_labels", {
+            "case.json": json.dumps({
+                "case_id": "long-labels",
+                "chart": {"chart_type": "bar", "x": "Group", "y": ["Value"]},
+            }),
+            "d.csv": "\n".join(rows) + "\n",
+        })
+        table = DS.load_csv(d / "d.csv")
+        case = json.loads((d / "case.json").read_text(encoding="utf-8"))
+        spec = SP.build_spec(table, case, {}, "")
+        original_close = RD.plt.close
+        fig = None
+        RD.plt.close = lambda *args, **kwargs: None
+        try:
+            rendered = RD.render(table, spec, _TMP / "round2_long_labels_out", stem="figure")
+            fig = RD.plt.gcf()
+            fig.canvas.draw()
+            renderer = fig.canvas.get_renderer()
+            boxes = [label.get_window_extent(renderer) for label in RD.plt.gca().get_xticklabels()]
+            overlaps = [(i, j) for i, a in enumerate(boxes) for j, b in enumerate(boxes)
+                        if j > i and a.overlaps(b)]
+        finally:
+            RD.plt.close = original_close
+            if fig is not None:
+                original_close(fig)
+        self.assertEqual(overlaps, [])
+        self.assertTrue(any("标签" in warning for warning in rendered.warnings))
+
+    def test_single_row_is_inferred_successfully(self) -> None:
+        d = _mkcase("round2_one_row", {
+            "case.json": '{"case_id":"one-row"}',
+            "d.csv": "Group,Value (mM)\nA,12.4\n",
+        })
+        res = run_case.run(d, _TMP / "round2_one_row_out")
+        self.assertEqual(res["status"], "ok", res["uncertainty"])
+        complete = next(c for c in res["checks"] if c["id"] == "values_complete")
+        self.assertIn("实绘 1 / 应绘 1", complete["measured"])
+
+    def test_missing_error_marks_result_partial_and_is_persisted(self) -> None:
+        d = _mkcase("round2_missing_error", {
+            "case.json": json.dumps({
+                "case_id": "missing-error",
+                "chart": {"chart_type": "bar", "x": "Group", "y": ["Value"], "error": "SD"},
+            }),
+            "d.csv": "Group,Value,SD\nA,1,0.2\nB,2,ND\nC,3,0.3\n",
+        })
+        res = run_case.run(d, _TMP / "round2_missing_error_out")
+        self.assertEqual(res["status"], "partial")
+        self.assertEqual(len(res["missing_error_values"]), 1)
+        self.assertEqual(res["missing_error_values"][0]["category"], "B")
+
+    def test_values_complete_rejects_unreported_point_shortfall(self) -> None:
+        result = RD.RenderResult(
+            artifacts=[],
+            plot_map=[RD.PlotPoint("Y", "A", 1.0, "d.csv:2#c2")],
+            font_used="",
+            axes_summary={"n_expected": 2},
+        )
+        check = CK.check_values_complete(result)
+        self.assertFalse(check["pass"])
+        self.assertIn("实绘 1 / 应绘 2", check["measured"])
+
+    def test_large_magnitude_range_emits_visual_warning(self) -> None:
+        d = _mkcase("round2_magnitude", {
+            "case.json": json.dumps({
+                "case_id": "magnitude",
+                "chart": {"chart_type": "bar", "x": "Group", "y": ["Value"]},
+            }),
+            "d.csv": "Group,Value\nA,0.001\nB,1000000\nC,0.002\n",
+        })
+        res = run_case.run(d, _TMP / "round2_magnitude_out")
+        self.assertTrue(any("数量级" in warning for warning in res["uncertainty"]))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

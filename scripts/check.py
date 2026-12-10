@@ -161,7 +161,8 @@ def check_labels(spec: ChartSpec, table: Table) -> dict:
 def check_legend(spec: ChartSpec, result: RenderResult) -> dict:
     """图例不能只是"存在"：每个系列名都必须真的出现在图内文字里，且条目数与系列数一致。"""
     series = list(result.axes_summary.get("series", []))
-    legend_needed = len(series) > 1 or spec.chart_type in ("line", "scatter")
+    legend_needed = ((len(series) > 1 and spec.chart_type != "heatmap")
+                     or spec.chart_type in ("line", "scatter"))
     svg = next((Path(a) for a in result.artifacts if a.endswith(".svg")), None)
     has_legend = False
     texts: list[str] = []
@@ -172,8 +173,11 @@ def check_legend(spec: ChartSpec, result: RenderResult) -> dict:
     absent = [s for s in series if s not in texts]
     ok = (has_legend and not absent) if legend_needed else not absent
     detail = f"图例={'有' if has_legend else '无'}，系列名可见 {len(series) - len(absent)}/{len(series)}"
+    required = (f"{len(series)} 个系列需要图例" if legend_needed
+                else ("热图使用 y 轴标签与色条，不强制图例"
+                      if spec.chart_type == "heatmap" else "单系列可不加图例"))
     return _result("legend_series", "图例项与系列数一致",
-                   f"{len(series)} 个系列需要图例" if legend_needed else "单系列可不加图例",
+                   required,
                    detail, ok,
                    [f"series={series}"] + ([f"图内找不到系列名：{absent}"] if absent else []))
 
@@ -186,7 +190,7 @@ def check_values_complete(result: RenderResult) -> dict:
     n = len(result.plot_map)
     expected = result.axes_summary.get("n_expected") or n
     miss = len(result.missing)
-    ok = n > 0 and miss == 0
+    ok = n > 0 and miss == 0 and n == expected
     evidence = [f"应绘 {expected} 点 / 实绘 {n} 点"]
     if result.missing:
         evidence += [f"缺失 {m['series']}/{m['category']} @ {m['source'] or '该行缺列'}（{m['text']!r}）"

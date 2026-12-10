@@ -116,7 +116,7 @@ def _dig(obj, keys: tuple[str, ...]):
 
 def _chart_type_from_text(text: str) -> str:
     t = str(text or "").casefold()
-    for word, kind in CHART_WORDS.items():
+    for word, kind in sorted(CHART_WORDS.items(), key=lambda item: len(item[0]), reverse=True):
         if word.casefold() in t:
             return kind
     return ""
@@ -300,7 +300,7 @@ def _infer(table: Table) -> ChartSpec:
     numeric_cols, cat_cols = [], []
     for i, h in enumerate(table.header):
         vals = table.numbers(i)
-        if len(vals) >= max(2, len(table.rows) // 2):
+        if len(vals) >= min(2, max(1, len(table.rows))):
             numeric_cols.append(i)
         else:
             cat_cols.append(i)
