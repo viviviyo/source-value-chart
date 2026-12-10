@@ -36,6 +36,14 @@ YLAB_KEYS = ("ylabel", "y_label", "纵轴标签")
 UNIT_KEYS = ("unit", "units", "单位")
 DPI_KEYS = ("dpi", "resolution", "分辨率")
 SIZE_KEYS = ("figsize", "size", "尺寸", "canvas")
+STYLE_BLOCK_KEYS = ("style", "styles", "样式", "appearance")
+COLOR_KEYS = ("colors", "color", "palette", "color_map", "配色")
+LEGEND_POS_KEYS = ("legend_pos", "legend", "图例位置", "legend_location")
+GRID_KEYS = ("grid", "网格", "gridlines")
+LW_KEYS = ("line_width", "linewidth", "lw", "线宽")
+MS_KEYS = ("marker_size", "markersize", "点大小")
+FS_KEYS = ("font_size", "fontsize", "字号")
+FAMILY_KEYS = ("font_family", "fontfamily", "font", "字体")
 
 
 @dataclass
@@ -67,6 +75,9 @@ class ChartSpec:
     style: Style = field(default_factory=Style)
     spec_source: str = "inferred"
     notes: list[str] = field(default_factory=list)
+    # 显式配置里点名了、但表里找不到的列。这不是"随便推断一下"就能糊过去的：
+    # 画错系列比画不出来更危险，所以 run_case 见到 errors 就直接 failed。
+    errors: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         d = asdict(self)
@@ -119,6 +130,34 @@ def load_spec_file(root: Path) -> tuple[dict, str]:
             except json.JSONDecodeError:
                 continue
     return {}, ""
+
+
+def _apply_style(spec: ChartSpec, merged: dict, notes: list[str]) -> None:
+    """把配置里的样式块读回来 —— 只写不读的话，chart_spec.json 就不是"可重放配置"。"""
+    block = merged
+    for k in STYLE_BLOCK_KEYS:
+        v = merged.get(k)
+        if isinstance(v, dict):
+            block = {**merged, **v}
+            break
+
+    colors = _as_list(_dig(block, COLOR_KEYS))
+    if colors:
+        spec.style.colors = colors
+    pos = _dig(block, LEGEND_POS_KEYS)
+    if isinstance(pos, str) and pos.strip():
+        spec.style.legend_pos = pos.strip()
+    grid = _dig(block, GRID_KEYS)
+    if isinstance(grid, bool):
+        spec.style.grid = grid
+    for attr, keys in (("line_width", LW_KEYS), ("marker_size", MS_KEYS),
+                       ("font_size", FS_KEYS)):
+        v = _dig(block, keys)
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            setattr(spec.style, attr, float(v))
+    fam = _dig(block, FAMILY_KEYS)
+    if isinstance(fam, str) and fam.strip():
+        spec.style.font_family = fam.strip()
 
 
 def build_spec(table: Table, case: dict | None = None, spec_file: dict | None = None,
@@ -178,12 +217,36 @@ def build_spec(table: Table, case: dict | None = None, spec_file: dict | None = 
         except (TypeError, ValueError):
             notes.append(f"画布尺寸无法解析：{size}")
 
+    _apply_style(spec, merged, notes)
+
     # 列名对不上时，尝试按表头做一次模糊对齐
-    spec.y = [c for c in (_align(table, name) for name in spec.y) if c]
+    y_aligned: list[str] = []
+    for name in spec.y:
+        hit = _align(table, name)
+        if hit:
+            y_aligned.append(hit)
+        else:
+            spec.errors.append(f"配置指定的 y 列 {name!r} 在 {table.name} 的列名里找不到")
+    spec.y = y_aligned
     if spec.x:
-        spec.x = _align(table, spec.x) or spec.x
+        hit = _align(table, spec.x)
+        if hit:
+            spec.x = hit
+        elif spec.spec_source == "config":
+            spec.errors.append(f"配置指定的 x 列 {spec.x!r} 在 {table.name} 的列名里找不到")
     if spec.error:
-        spec.error = _align(table, spec.error) or spec.error
+        hit = _align(table, spec.error)
+        if hit:
+            spec.error = hit
+        else:
+            spec.notes.append(f"误差列 {spec.error!r} 找不到，本次不画误差线。")
+            spec.error = ""
+
+    # 显式配置已经点名了列却对不上 → 直接失败，绝不退到结构推断去画另一组系列
+    if spec.errors:
+        spec.spec_source = spec.spec_source or "config"
+        spec.notes.extend(spec.errors)
+        return spec
 
     if not spec.y or not spec.x:
         inferred = _infer(table)

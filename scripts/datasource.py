@@ -69,6 +69,29 @@ def parse_number(text: str) -> float | None:
         return None
 
 
+def is_censored(text: str) -> bool:
+    """`<0.01` / `>100` 这类是「断限值」，不是精确数。画在图上只能当边界用。"""
+    t = str(text or "").strip()
+    return bool(t) and t[0] in "<>≤≥"
+
+
+def is_range(text: str) -> bool:
+    """`12–15` 这类是区间，取的是下界，同样不是精确数。"""
+    t = str(text or "").strip()
+    return bool(t) and bool(re.search(r"\d\s*[–—~]\s*\d", t))
+
+
+def value_kind(text: str) -> str:
+    """exact / censored / range / missing —— 用来告诉用户"这个数是什么性质"。"""
+    if parse_number(text) is None:
+        return "missing"
+    if is_censored(text):
+        return "censored"
+    if is_range(text):
+        return "range"
+    return "exact"
+
+
 @dataclass
 class Table:
     path: Path
@@ -138,17 +161,39 @@ def _split_line(line: str, delimiter: str) -> list[str]:
     return next(csv.reader([line], delimiter=delimiter))
 
 
+def guess_delimiter(lines: list[str], prefer_tab: bool = False) -> str:
+    """在 `,` / `\\t` / `;` 里挑一个"每行出现次数最一致"的。
+
+    只看第一行会踩坑：表头带注释、或字段里有千分位逗号时都会判错。
+    一致性打分 = 众数出现行数 × 10 + 平均出现次数，让"每行都切出同样多列"的那个赢。
+    """
+    sample = [ln for ln in lines if ln.strip() and not ln.lstrip().startswith("#")][:8]
+    if not sample:
+        return "\t" if prefer_tab else ","
+    cands = ["\t", ",", ";"] if prefer_tab else [",", "\t", ";"]
+    best, best_score = cands[0], -1.0
+    for d in cands:
+        counts = [ln.count(d) for ln in sample]
+        if max(counts) == 0:
+            continue
+        mode_freq = max(counts.count(c) for c in set(counts) if c > 0)
+        score = mode_freq * 10 + sum(counts) / len(counts)
+        if score > best_score:
+            best, best_score = d, score
+    return best
+
+
 def load_csv(path: Path) -> Table:
     raw = path.read_text(encoding="utf-8-sig", errors="replace")
     lines = raw.splitlines()
-    delim = "\t" if path.suffix.lower() in {".tsv", ".dat"} or "\t" in (lines[0] if lines else "") else ","
-    if path.suffix.lower() == ".txt" and (lines and ("," not in lines[0]) and (("\t" in lines[0]) or (";" in lines[0]))):
-        delim = "\t" if "\t" in lines[0] else ";"
+    suffix = path.suffix.lower()
+    delim = guess_delimiter(lines, prefer_tab=suffix in {".tsv", ".dat"})
     header: list[str] = []
     rows: list[list[Cell]] = []
     start = 0
     for i, line in enumerate(lines):
-        if line.strip():
+        # 表头之前的 `#` 注释行要跳过，否则会被当成表头
+        if line.strip() and not line.lstrip().startswith("#"):
             header = [h.strip() for h in _split_line(line, delim)]
             start = i + 1
             break

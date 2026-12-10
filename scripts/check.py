@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import html
 import json
 import re
 import struct
@@ -42,6 +43,7 @@ def check_value_trace(table: Table, result: RenderResult) -> dict:
     """
     bad: list[str] = []
     ok_n = 0
+    weak = 0
     cache: dict[Path, Table | None] = {}
     for p in result.plot_map:
         m = re.match(r"^(.*):(\d+)#c(\d+)$", p.locator)
@@ -58,11 +60,14 @@ def check_value_trace(table: Table, result: RenderResult) -> dict:
             cell = reloaded.cell_at(line, col)
             raw = cell.text if cell is not None else None
         if raw is None:
+            # 退路：源文件用 loader 读不出来时，只对纯文本格式按物理行切分。
+            # 这条路比 loader 弱（不认引号、不认 xlsx/pdf），所以结论要标成"弱证据"。
             parts = _split_at_line(src, line)
             if not parts or col > len(parts):
                 bad.append(f"{p.locator} 读不到源单元格")
                 continue
             raw = parts[col - 1]
+            weak += 1
         # 必须与 datasource.parse_number 同一套规则：源表里 "45.2%" / "12.4±0.8" /
         # "<0.01" 这类写法在画图时被解析成 45.2 / 12.4 / 0.01，这里若用裸 float()
         # 会判为"非数值"造成假失败。
@@ -74,10 +79,15 @@ def check_value_trace(table: Table, result: RenderResult) -> dict:
             bad.append(f"{p.locator} 源值 {val} ≠ 图上 {p.value}")
             continue
         ok_n += 1
+    note = ""
+    if bad:
+        note = "存在对不上的图元"
+    elif weak:
+        note = f"其中 {weak} 个图元只能按文本行切分核对（弱证据）"
     return _result("value_trace", "图元数值可回溯到源单元格", "全部命中",
-                   f"{ok_n}/{len(result.plot_map)} 命中", not bad and ok_n > 0,
-                   bad[:10] or [f"{ok_n} 个图元逐一对回源文件"],
-                   "" if not bad else "存在对不上的图元")
+                   f"{ok_n}/{len(result.plot_map)} 命中" + (f"（弱证据 {weak}）" if weak else ""),
+                   not bad and ok_n > 0,
+                   bad[:10] or [f"{ok_n} 个图元逐一对回源文件"], note)
 
 
 def check_svg_editable(artifacts: list[str]) -> dict:
@@ -149,26 +159,41 @@ def check_labels(spec: ChartSpec, table: Table) -> dict:
 
 
 def check_legend(spec: ChartSpec, result: RenderResult) -> dict:
-    n_series = len(result.axes_summary.get("series", []))
-    legend_needed = n_series > 1 or spec.chart_type in ("line", "scatter")
+    """图例不能只是"存在"：每个系列名都必须真的出现在图内文字里，且条目数与系列数一致。"""
+    series = list(result.axes_summary.get("series", []))
+    legend_needed = len(series) > 1 or spec.chart_type in ("line", "scatter")
     svg = next((Path(a) for a in result.artifacts if a.endswith(".svg")), None)
     has_legend = False
+    texts: list[str] = []
     if svg and svg.is_file():
         txt = svg.read_text(encoding="utf-8", errors="replace")
         has_legend = "legend" in txt.lower()
-    ok = has_legend if legend_needed else True
+        texts = [html.unescape(t).strip() for t in re.findall(r"<text[^>]*>(.*?)</text>", txt, re.S)]
+    absent = [s for s in series if s not in texts]
+    ok = (has_legend and not absent) if legend_needed else not absent
+    detail = f"图例={'有' if has_legend else '无'}，系列名可见 {len(series) - len(absent)}/{len(series)}"
     return _result("legend_series", "图例项与系列数一致",
-                   f"{n_series} 个系列需要图例" if legend_needed else "单系列可不加图例",
-                   f"图例={'有' if has_legend else '无'}", ok,
-                   [f"series={result.axes_summary.get('series')}"])
+                   f"{len(series)} 个系列需要图例" if legend_needed else "单系列可不加图例",
+                   detail, ok,
+                   [f"series={series}"] + ([f"图内找不到系列名：{absent}"] if absent else []))
 
 
 def check_values_complete(result: RenderResult) -> dict:
-    ys = [p.value for p in result.plot_map]
-    nan = sum(1 for p in result.plot_map if p.value != p.value)
-    ok = len(ys) > 0 and nan == 0
-    return _result("values_complete", "绘图数据完整（无缺失/NaN）", "图元数 > 0 且无 NaN",
-                   f"{len(ys)} 个图元, NaN {nan}", ok, [f"点数 {len(ys)}"])
+    """分母必须是"源数据本该画出的点数"，不是"已经画出来的点数"。
+
+    只数 plot_map 会把缺失值判成完整——这正是题面说的"失败不可见"。
+    """
+    n = len(result.plot_map)
+    expected = result.axes_summary.get("n_expected") or n
+    miss = len(result.missing)
+    ok = n > 0 and miss == 0
+    evidence = [f"应绘 {expected} 点 / 实绘 {n} 点"]
+    if result.missing:
+        evidence += [f"缺失 {m['series']}/{m['category']} @ {m['source'] or '该行缺列'}（{m['text']!r}）"
+                     for m in result.missing[:8]]
+    return _result("values_complete", "绘图数据完整（无缺失/NaN）", "实绘点数 = 应绘点数 且 > 0",
+                   f"实绘 {n} / 应绘 {expected}，缺失 {miss}", ok, evidence,
+                   "" if not miss else "有单元格没有数值，已跳过不画（未按 0 处理）")
 
 
 def check_caption_n(table: Table, spec: ChartSpec, caption: str) -> dict | None:

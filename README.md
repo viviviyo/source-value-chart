@@ -32,9 +32,9 @@ python /skills/weekly-skill/scripts/run_case.py     # 自动探测 /input → /a
 | 检查 | 判据 | 对应考点 |
 | --- | --- | --- |
 | `value_trace` | 每个图元回源重解析后必须等于图上值 | 数值与源数据对不上 |
-| `values_complete` | 图元数 > 0、NaN = 0 | 数据缺失被当成 0 |
+| `values_complete` | 实绘点数 = 应绘点数（分母是源数据本该画出的格数） | 数据缺失被当成完整 |
 | `axis_labels` | 轴标签非空，源列单位必须出现在标签或单位里 | 单位/量级写错 |
-| `legend_series` | 多系列/折线/散点必须有图例且与系列数一致 | 图例与系列错配 |
+| `legend_series` | 必须有图例，且每个系列名都真的出现在图内文字里 | 图例与系列错配 |
 | `svg_editable` | SVG 里 `<text>` ≥ 1 | 文字被转曲，不可再改 |
 | `pdf_font_embedded` | `/FontFile` > 0 且 `/Type3` = 0 | 导出件是位图字形 |
 | `png_dpi` | `pHYs` 反算 dpi 与声明一致 | 分辨率不满足投稿 |
@@ -71,6 +71,21 @@ ND  n.a.  NaN  n.d.  —  空  →  None（缺失就是缺失，绝不当 0）
 
 用了哪一级会写进 `result.json` 的 `spec_source`，评审能看出这是"按材料定的"还是"模型想的"。
 
+## 缺失与断限值：说出来，不藏
+
+真实实验表一定有 `ND`、`<0.01`、`12–15` 这种格。处理原则是**既不补 0，也不装作没看见**：
+
+| 情况 | 图怎么画 | 记录在哪 |
+| --- | --- | --- |
+| `ND` / 空 / `n.a.` | 该点不画（不补 0，不画假点） | `missing_values` + `uncertainty`，`status=partial` |
+| `<0.01` / `>100`（断限值） | 用边界值 | `censored_values`，注明"不是精确值" |
+| `12–15`（区间） | 用下界 | `censored_values`，注明"取下界" |
+| 误差列有个空格 | 该点不画误差线（**不写成 0 误差**） | `uncertainty` |
+| 配置点名的列在表里找不到 | 不出图 | `status=failed`（画错系列比画不出来更糟） |
+
+这一条是验收会话逼出来的：改之前，5 个数据格里缺 1 个，`values_complete` 仍以"已画出的 4 个点"
+为分母判通过，`status=ok`、`uncertainty=[]` —— 图很漂亮，但没人知道少了一根柱子。
+
 ## 实测一例
 
 示例输入 `tests/fixtures/case_basic`（3 组 × 2 系列 + SD 误差列）：
@@ -95,12 +110,16 @@ pdf_font     FontFile×1 Type3×0    png_dpi  300 dpi
 ## 自测
 
 ```bash
-python tests/test_chart.py     # 43 项，全绿
+python tests/test_chart.py     # 52 项，全绿
 ```
 
 覆盖：9 类数值写法、五种格式的行列定位、作图意图三级优先、端到端 7 项自检、
 **篡改一个图元值后溯源必须报错**、`%`/`±` 脏单元格仍可溯源、xlsx/pdf 端到端、
-散文输入与无数值列必须 `failed`、无中文字体必须 warning、镜像输出。
+散文输入与无数值列必须 `failed`、无中文字体必须 warning、镜像输出；
+以及验收会话逼出来的那一批：缺失值必须 `partial` 并进 `missing_values`、
+断限值必须标记、误差缺失不许画成 0 误差、配置列对不上必须 `failed`、
+分号 CSV + 表头注释能读、样式块写得出去也读得回来、图例缺系列名要抓得住、
+`task.md` 里的 `n=` 也要比对、`case_id` 缺失写 `unknown`。
 
 ## 目录
 

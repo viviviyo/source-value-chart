@@ -60,6 +60,8 @@ python scripts/run_case.py --input tests/fixtures/case_basic --out /tmp/out
   "checks": [ { "id": "value_trace", "pass": true, "measured": "6/6 命中", … } ],
   "check_summary": { "total": 7, "passed": 7, "failed": [] },
   "sources": [ { "file": "data.csv", "rows": 3, "columns": [ … ] } ],
+  "missing_values": [],           // 没有数值、因此没画进去的格（含定位与原文）
+  "censored_values": [],          // 断限值/区间值，图上用的是边界值或下界
   "uncertainty": [ … ],           // 所有"没做到"的地方，一条都不藏
   "change_log": [ { "at": "…", "what": "run_case.py 生成图稿" } ]
 }
@@ -102,6 +104,9 @@ python scripts/run_case.py --input tests/fixtures/case_basic --out /tmp/out
 ```
 12.4   1,234.5   45.2%   12.4±0.8   12.4 (0.8)   <0.01   12–15   −3.2(全角负号)
 ND  n.a.  NaN  n.d.  —  空   →  None（缺失就是缺失，绝不当 0）
+
+另外两类会被单独标记，不会被伪装成精确值：
+`<0.01` / `>100` → 断限值（censored）；`12–15` → 区间值（range，取下界）
 ```
 
 > 这就是最容易出事的地方：画图时 `45.2%` 被解析成 45.2，校验时若用裸 `float()`
@@ -136,9 +141,9 @@ ND  n.a.  NaN  n.d.  —  空   →  None（缺失就是缺失，绝不当 0）
 | id | 检查什么 | 判据 |
 | --- | --- | --- |
 | `value_trace` | 图元数值可回溯到源单元格 | 全部命中（任一 ≠ 即失败） |
-| `values_complete` | 数据完整 | 图元数 > 0 且 NaN = 0 |
-| `axis_labels` | 轴标签与单位齐全且与源列一致 | xlabel 非空；y 轴有标签或单位；源列单位出现在标签/单位里 |
-| `legend_series` | 图例与系列对齐 | 多系列/折线/散点必须有图例 |
+| `values_complete` | 数据完整 | **实绘点数 = 应绘点数** 且 > 0（分母是源数据本该画出的格数，不是已画出的点数——只数已画的会把缺失判成完整） |
+| `axis_labels` | 轴标签与单位齐全且与源列一致 | xlabel 非空；y 轴有标签或单位（heatmap 不要求 y 轴标签）；源列括号里的单位必须出现在标签/单位里 |
+| `legend_series` | 图例与系列对齐 | 多系列/折线/散点必须有图例，且**每个系列名都要真的出现在图内文字里** |
 | `svg_editable` | SVG 文字未转曲 | `<text>` ≥ 1 |
 | `pdf_font_embedded` | PDF 字体嵌入且非位图字形 | `/FontFile` > 0 且 `/Type3` = 0 |
 | `png_dpi` | 分辨率符合声明 | `pHYs` 反算 dpi 与 `spec.dpi` 差 ≤ max(2, 1%) |
@@ -154,7 +159,10 @@ ND  n.a.  NaN  n.d.  —  空   →  None（缺失就是缺失，绝不当 0）
 | 输入里没有任何可解析成表的文件 | `status=failed`，说明缺什么 | 是 |
 | 有表但没有数值列 | `status=failed`，提示"检查 y 列是否为数值列" | 是 |
 | 只有散文、没有表 | `status=failed`，不硬造图 | 是 |
-| 部分图元是 `ND`/空 | 该点跳过不画，其余照画，`status=partial`（若因此某项检查不过） | 是 |
+| 单元格是 `ND`/空 | 该点跳过不画（不补 0，也不画假点），逐个列进 `missing_values` 与 `uncertainty`，`status=partial` | 是 |
+| 单元格是 `<0.01` / `>100` / `12–15` | 图上用边界值或下界，但逐个列进 `censored_values`，说明"这不是精确值"，`status=partial` | 是 |
+| 误差列有空格 | 该点不画误差线（不写成 0 误差，那等于"声称无误差"） | 是 |
+| 显式配置点名的列在表里找不到 | `status=failed`，**不退到结构推断去画另一组系列**（画错系列比画不出来更糟） | 是 |
 | 多张表同时存在 | 按 `task.md` 关键词与列名打分选一张，**把其余表名列进 uncertainty** | 是 |
 | 无中文字体 | 退回 DejaVu Sans，明写"可能显示为方框" | 是 |
 | PDF 是扫描件 / 子集字体无 ToUnicode | 抽不到表 → 按"无表"处理，不猜数字 | 是 |
@@ -176,11 +184,17 @@ ND  n.a.  NaN  n.d.  —  空   →  None（缺失就是缺失，绝不当 0）
   "error": "SD",                             // 误差线列（可省）
   "title": "ComC 表达量随基因型变化",
   "xlabel": "Group", "ylabel": "ComC 浓度", "unit": "mM",
-  "dpi": 300, "figsize": [6.4, 4.2]
+  "dpi": 300, "figsize": [6.4, 4.2],
+  "style": {                                 // 样式块：写出去、也读得回来（可重放）
+    "colors": ["#4C72B0", "#DD8452"],
+    "legend_pos": "upper right",
+    "grid": false, "line_width": 1.2, "marker_size": 4
+  }
 }
 ```
 
 不写这个文件也能跑——按表结构推断，并把 `spec_source` 记成 `inferred`。
+**但一旦写了 `x`/`y` 而表里对不上，就直接 `failed`**，不会"推断一下"换个系列画给你看。
 
 ---
 
@@ -198,7 +212,7 @@ ND  n.a.  NaN  n.d.  —  空   →  None（缺失就是缺失，绝不当 0）
 ## 八、自查方法（跑完怎么确认它没骗你）
 
 ```bash
-python tests/test_chart.py        # 43 项回归，全绿才算能交
+python tests/test_chart.py        # 52 项回归，全绿才算能交
 ```
 
 回归覆盖：数值解析 9 类写法、行列定位（csv/md/json/xlsx/pdf）、作图意图三级优先、
@@ -223,7 +237,7 @@ scripts/spec.py          作图意图 → ChartSpec
 scripts/render.py        出图 + 图元溯源 + 三件套导出
 scripts/check.py         七项自检（含回源逐点校验）
 scripts/run_case.py      平台入口：探测 → 跑 → 镜像
-tests/test_chart.py      43 项回归
+tests/test_chart.py      52 项回归
 tests/fixtures/case_basic/  演示用示例输入（非正式案例）
 ```
 

@@ -442,6 +442,111 @@ class TestBinarySources(unittest.TestCase):
         self.assertTrue(res["uncertainty"])
 
 
+class TestHonestFailurePaths(unittest.TestCase):
+    """验收会话揪出来的那一类问题：不是画不出来，是"画出来了但没说实话"。"""
+
+    def test_missing_cell_is_reported_not_hidden(self) -> None:
+        d = _mkcase("miss", {
+            "case.json": '{"case_id":"miss-1"}',
+            "m.csv": "组别,表达量 (FPKM)\nWT,12.4\nKO,ND\nRescue,11.9\n",
+        })
+        res = run_case.run(d, _TMP / "miss_out")
+        self.assertEqual(res["status"], "partial")
+        self.assertEqual(len(res["missing_values"]), 1)
+        self.assertEqual(res["missing_values"][0]["category"], "KO")
+        comp = next(c for c in res["checks"] if c["id"] == "values_complete")
+        self.assertFalse(comp["pass"])
+        self.assertIn("实绘 2 / 应绘 3", comp["measured"])
+        self.assertTrue(any("没有数值" in u for u in res["uncertainty"]))
+
+    def test_censored_value_is_flagged(self) -> None:
+        d = _mkcase("cens", {
+            "case.json": '{"case_id":"cens-1"}',
+            "c.csv": "组别,抑制率 (%),检测限\nA,45.2,<0.01\nB,63.1,<0.01\n",
+        })
+        res = run_case.run(d, _TMP / "cens_out")
+        self.assertEqual(res["status"], "partial")
+        kinds = {c["kind"] for c in res["censored_values"]}
+        self.assertEqual(kinds, {"censored"})
+        self.assertTrue(any("断限值" in u for u in res["uncertainty"]))
+
+    def test_missing_error_is_not_zero_error(self) -> None:
+        d = _mkcase("err", {
+            "case.json": '{"case_id":"err-1","chart":{"x":"组别","y":["值"],"error":"SD"}}',
+            "e.csv": "组别,值,SD\nA,1,0.2\nB,2,ND\n",
+        })
+        res = run_case.run(d, _TMP / "err_out")
+        self.assertTrue(any("误差列" in u for u in res["uncertainty"]))
+
+    def test_explicit_config_mismatch_fails_loudly(self) -> None:
+        d = _mkcase("badcol", {
+            "case.json": '{"case_id":"bad-1","chart":{"x":"组别","y":["根本不存在的列"]}}',
+            "b.csv": "组别,值\nA,1\nB,2\n",
+        })
+        res = run_case.run(d, _TMP / "bad_out")
+        self.assertEqual(res["status"], "failed")
+        self.assertTrue(any("根本不存在的列" in u for u in res["uncertainty"]))
+        # 失败时不能偷偷退到"按表结构推断"画另一组系列
+        self.assertFalse((_TMP / "bad_out" / "figure.svg").exists())
+
+    def test_case_id_falls_back_to_unknown(self) -> None:
+        d = _mkcase("noid", {"case.json": '{"task":"x"}', "n.csv": "组别,值\nA,1\nB,2\n"})
+        res = run_case.run(d, _TMP / "noid_out")
+        self.assertEqual(res["case_id"], "unknown")
+
+
+class TestReadAndReplay(unittest.TestCase):
+    def test_semicolon_csv_with_header_comment(self) -> None:
+        p = _TMP / "semi" / "s.csv"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("# 导出时间 2026-12-01\n# 仪器 ABI7500\n组别;值;SD\nA;1.5;0.1\nB;2.5;0.2\n",
+                     encoding="utf-8")
+        t = DS.load_csv(p)
+        self.assertEqual(t.header, ["组别", "值", "SD"])
+        self.assertEqual(t.delimiter, ";")
+        self.assertEqual(len(t.rows), 2)
+        self.assertEqual(t.rows[1][1].num, 2.5)
+
+    def test_style_block_is_read_back(self) -> None:
+        d = _mkcase("style", {
+            "case.json": '{"case_id":"style-1"}',
+            "s.csv": "组别,值\nA,1\nB,2\n",
+            "chart_spec.json": json.dumps({
+                "chart_type": "bar", "x": "组别", "y": ["值"], "dpi": 200,
+                "style": {"colors": ["#FF0000", "#00FF00"], "legend_pos": "lower left",
+                          "grid": True, "line_width": 2.5, "marker_size": 7},
+            }, ensure_ascii=False),
+        })
+        res = run_case.run(d, _TMP / "style_out")
+        saved = json.loads((_TMP / "style_out" / "chart_spec.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["style"]["colors"][0], "#FF0000")
+        self.assertEqual(saved["style"]["legend_pos"], "lower left")
+        self.assertTrue(saved["style"]["grid"])
+        self.assertEqual(saved["style"]["line_width"], 2.5)
+        self.assertEqual(res["chart"]["dpi"], 200)
+
+    def test_legend_check_catches_missing_series_name(self) -> None:
+        svg = _TMP / "leg.svg"
+        svg.write_text('<svg><g id="legend_1"><text>甲</text></g>'
+                       '<text>刻度</text></svg>', encoding="utf-8")
+        res = RD.RenderResult(artifacts=[str(svg)], plot_map=[], font_used="",
+                             axes_summary={"series": ["甲", "乙"]})
+        r = CK.check_legend(SP.ChartSpec(chart_type="bar"), res)
+        self.assertFalse(r["pass"])
+        self.assertIn("乙", str(r["evidence"]))
+
+    def test_caption_n_from_task_md_is_checked(self) -> None:
+        d = _mkcase("capn", {
+            "case.json": '{"case_id":"cap-1"}',
+            "c.csv": "组别,值\nA,1\nB,2\n",
+            "task.md": "画柱状图。图注：各组表达量（n=9）。\n",
+        })
+        res = run_case.run(d, _TMP / "capn_out")
+        cap = [c for c in res["checks"] if c["id"] == "caption_n"]
+        self.assertTrue(cap, "task.md 里的 n= 应该被扫到")
+        self.assertFalse(cap[0]["pass"])
+
+
 class TestCaptionAndMirror(unittest.TestCase):
     def test_caption_n_mismatch_is_reported(self) -> None:
         table = DS.load_csv(_FIXTURE / "data.csv")

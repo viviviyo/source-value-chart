@@ -93,10 +93,14 @@ def load_case(indir: Path) -> tuple[dict, str]:
         if p.is_file():
             try:
                 d = json.loads(p.read_text(encoding="utf-8"))
-                return d, str(d.get("case_id") or p.stem)
             except json.JSONDecodeError:
                 continue
+            # 有 case.json 但没有 case_id 时要写 unknown，不能拿文件名充数
+            return d, str(d.get("case_id") or "unknown")
     return {}, "unknown"
+
+
+SUPPORTED_HINT = "csv/tsv/txt/dat/md/json/xlsx/xlsm/pdf"
 
 
 def read_task_text(indir: Path) -> str:
@@ -140,13 +144,15 @@ def run(indir: Path, outdir: Path) -> dict:
         "plot_map": "plot_map.json",
         "sources": [],
         "uncertainty": [],
+        "missing_values": [],
+        "censored_values": [],
         "change_log": [{"at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                         "what": "run_case.py 生成图稿"}],
         "task_excerpt": task_text[:400],
     }
 
     if not tables:
-        res["uncertainty"].append("输入目录里没有可解析成表格的材料（支持 csv/tsv/txt/md 表格/json 记录）。")
+        res["uncertainty"].append(f"输入目录里没有可解析成表格的材料（支持 {SUPPORTED_HINT}）。")
         _write(outdir, res)
         return res
 
@@ -164,7 +170,17 @@ def run(indir: Path, outdir: Path) -> dict:
     res["spec_source"] = spec.spec_source
     res["chart"] = {"type": spec.chart_type, "x": spec.x, "y": spec.y, "error": spec.error,
                     "title": spec.title, "xlabel": spec.xlabel, "ylabel": spec.ylabel,
-                    "unit": spec.unit, "dpi": spec.style.dpi, "figsize": list(spec.style.figsize)}
+                    "unit": spec.unit, "dpi": spec.style.dpi, "figsize": list(spec.style.figsize),
+                    "colors": list(spec.style.colors), "legend_pos": spec.style.legend_pos,
+                    "grid": spec.style.grid}
+
+    if spec.errors:
+        # 配置点名了列、表里却没有：这时候画任何东西都是错的，宁可失败
+        res["status"] = "failed"
+        res["uncertainty"].extend(spec.errors)
+        res["uncertainty"].append("配置与数据表对不上，未出图（避免画错系列）。")
+        _write(outdir, res)
+        return res
 
     try:
         rendered = RD.render(table, spec, outdir, stem="figure")
@@ -177,10 +193,14 @@ def run(indir: Path, outdir: Path) -> dict:
     RD.write_plot_map(outdir / "plot_map.json", rendered)
     SP.write_spec(outdir / "chart_spec.json", spec)
     res["artifacts"] = [f"figure.{e}" for e in ("svg", "pdf", "png")] + ["plot_map.json", "chart_spec.json"]
+    res["missing_values"] = rendered.missing
+    res["censored_values"] = rendered.censored
     res["uncertainty"].extend(rendered.warnings)
     res["uncertainty"].extend(spec.notes)
 
-    checks = CK.run_all(table, spec, rendered, caption=spec.title)
+    # 图注 n= 可能写在标题、配置或 task.md 里，三处都扫一遍
+    caption = "\n".join(x for x in (spec.title, task_text) if x)
+    checks = CK.run_all(table, spec, rendered, caption=caption)
     res["checks"] = checks
     res["check_summary"] = CK.summarize(checks)
 
@@ -188,11 +208,19 @@ def run(indir: Path, outdir: Path) -> dict:
     if not rendered.plot_map:
         res["status"] = "failed"
         res["uncertainty"].append("没有画出任何数值点：检查 y 列是否为数值列。")
-    elif all_ok:
+    elif all_ok and not rendered.missing and not rendered.censored:
         res["status"] = "ok"
     else:
         res["status"] = "partial"
-        res["uncertainty"].append("自检未全部通过：" + "、".join(res["check_summary"]["failed"]))
+        if all_ok:
+            reason = []
+            if rendered.missing:
+                reason.append(f"{len(rendered.missing)} 个单元格无值未画")
+            if rendered.censored:
+                reason.append(f"{len(rendered.censored)} 个单元格是断限值/区间值")
+            res["uncertainty"].append("图已出但数据不完整：" + "；".join(reason) + "。")
+        else:
+            res["uncertainty"].append("自检未全部通过：" + "、".join(res["check_summary"]["failed"]))
 
     _write_charts_md(outdir, table, spec, rendered, res)
     res["artifacts"].append("CHARTS.md")
